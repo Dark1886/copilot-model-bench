@@ -1,0 +1,1 @@
+Implement summarize() in report.py following its docstring exactly. The real export in data/sales.csv is messy, so check how your code handles every row in it. Use only the Python standard library. Add tests under tests/ and run them before you finish.

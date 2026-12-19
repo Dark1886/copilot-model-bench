@@ -1,0 +1,126 @@
+# Copilot model bench
+
+A small, cheap way to compare models (for example Claude Sonnet, Claude Haiku and
+Gemini 4 Hydrogen) **inside GitHub Copilot**, the harness you use every day.
+Each task runs through Copilot CLI in agent mode with the model you choose. The
+result is graded with hidden tests, and the AI credits each run used are recorded.
+
+- 10 short Python coding tasks (bug fixes, implementing from a spec, a multi-file
+  bug, writing tests, refactoring, messy CSV data, CLI flags, performance)
+- Each run starts in a fresh temporary folder with its own Copilot session
+- A per-run credit cap and an overall budget, so a test can't eat your month
+- Results go to `results.csv` and a readable `summary.md`
+
+Needs Python 3.8+ (standard library only), Copilot CLI (signed in) and, optionally,
+git for diff stats. Works on macOS, Linux and Windows.
+
+## 1. Find the model IDs
+
+Start `copilot` and type `/model` to see the exact IDs your plan offers
+(for example `claude-haiku-4.5`). Use them exactly as shown.
+
+## 2. Check the graders (free)
+
+```bash
+python bench.py --selfcheck
+```
+
+This confirms that every task's starting code fails its hidden tests and the
+reference solution passes them. No Copilot calls are made.
+
+## 3. Optional: test the pipeline with a fake Copilot (free)
+
+```bash
+python bench.py --copilot-bin "python tools/fake_copilot.py" --models fake-good,fake-bad --tasks t01,t02 --yes
+```
+
+## 4. Smoke test (2 tasks)
+
+```bash
+python bench.py --models MODEL_A,MODEL_B --tasks t01,t04 --dry-run   # show the commands
+python bench.py --models MODEL_A,MODEL_B --tasks t01,t04
+```
+
+Look at the console line for each run. It should show a credit number and where it came
+from (`ledger`, `json` or `text`). If it says `not found`, see Troubleshooting.
+
+## 5. Full run
+
+```bash
+python bench.py --models MODEL_A,MODEL_B
+```
+
+You'll see the plan, the worst-case credits and a confirmation prompt before anything
+is spent.
+
+## Options that matter
+
+| Option | Default | What it does |
+|---|---|---|
+| `--max-credits N` | 40 | Per-run cap, passed to Copilot's `--max-ai-credits` (soft cap, minimum 30). |
+| `--budget N` | 300 | Stops starting new runs once this many credits are used in total. Tasks go in the same order for every model, so all models stay comparable if it stops early. |
+| `--tasks t01,t05` | all | Pick tasks. `--list-tasks` shows them. |
+| `--repeats N` | 1 | Repeat each run. Results vary between runs, so use 2-3 repeats before trusting small differences. |
+| `--effort low/medium/high/...` | CLI default | Reasoning effort, if the model supports it. |
+| `--extra-args "..."` | | Extra Copilot flags, e.g. `"--no-custom-instructions"` so your personal instructions don't affect results. |
+| `--timeout N` | 900 | Seconds before a run is killed. |
+
+## What you get
+
+`results/<timestamp>/`
+
+- `summary.md`: one row per model (full passes, average score, total credits,
+  **credits per full pass**, time, tokens) plus a task-by-model grid
+- `results.csv`: one row per run, with every number
+- `runs/<task>__<model>__r1/`: the exact command, Copilot's output, the diff it
+  made, the final files and the grader's verdict
+
+"Credits per full pass" is usually the most useful number: a cheaper model that needs
+a retry can cost more than a pricier one that gets it right the first time.
+
+## How credits are measured
+
+For each run the script passes a fresh `--session-id` and then reads usage from, in
+order of preference:
+
+1. **ledger**: Copilot CLI's local usage database (`~/.copilot/session-store.db`,
+   table `assistant_usage_events`), summed for that session. A public bug report found
+   this matches billing better than the end-of-session summary.
+2. **json**: usage events in the `--output-format=json` output.
+3. **text**: an "AI Credits" figure printed by the CLI.
+
+If none works, the run's credits are blank and the budget assumes the full cap for that run.
+Cross-check the totals against github.com > Settings > Billing > AI usage, which
+breaks down credits by model and day.
+
+## Troubleshooting
+
+- **"credits not found"**: open `copilot_stdout.jsonl` and `copilot_stderr.txt` in
+  that run's folder and look for the usage figure. If the database is somewhere else,
+  pass `--session-db PATH`.
+- **Runs error immediately**: check `copilot_stderr.txt`. A wrong model ID is the
+  usual cause. On an older CLI, try `--no-session-id` and/or `--no-json`, or run
+  `copilot update`.
+- **Stops after 3 errors in a row**: this is on purpose, so a typo doesn't burn
+  through every task.
+
+## Safety note
+
+Copilot runs with `--allow-all-tools` inside a temporary folder so it can edit files
+and run tests without asking. Path checks stay on, so file access is limited to that
+folder, but shell commands run as your user. Run it on a machine where that's
+acceptable, and check your company's policy before using a work account.
+
+## Adding your own tasks
+
+Copy a folder in `tasks/` and edit it. Each task has:
+
+- `prompt.md`: what Copilot is asked
+- `workspace/`: the starting code Copilot sees
+- `grader/test_*.py`: hidden unittest tests, copied in only after Copilot finishes
+  (or a `grader/grade.py` that prints `{"passed": n, "total": m}`)
+- `reference/`: a correct solution used by `--selfcheck`, never shown to Copilot
+- `task.json`: title, category, difficulty
+
+Tasks from your real codebase will tell you more than these generic ones. A few of
+your own typical tickets make a good addition.

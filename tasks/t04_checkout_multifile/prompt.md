@@ -1,0 +1,1 @@
+Customers are reporting wrong totals on their checkout receipts, especially when they use a discount code. The pricing rules are in PRICING.md. Find and fix every place in the shop package where the code doesn't follow those rules. Keep the public function names the same and don't modify the existing tests. Run the tests before you finish.

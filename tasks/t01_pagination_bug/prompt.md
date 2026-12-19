@@ -1,0 +1,1 @@
+The tests in tests/test_pagination.py are failing. Fix the bugs in pagination.py so the functions behave as their docstrings describe, including edge cases the current tests don't cover. Do not modify the tests. Run the tests to confirm before you finish.

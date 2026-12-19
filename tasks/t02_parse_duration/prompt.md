@@ -1,0 +1,1 @@
+Implement parse_duration in duration.py. The docstring is the spec, so follow it exactly, including every error case it lists. Add whatever tests you think are useful under tests/, and run them before you finish.

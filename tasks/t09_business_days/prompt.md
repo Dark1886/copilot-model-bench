@@ -1,0 +1,1 @@
+We got a bug report: "SLA reports show too many business days, and the numbers are off whenever there's a holiday." The function is business_days_between in workdays.py. Fix it so it matches its docstring exactly. Don't modify the existing tests, but add more under tests/ for the cases you fix, and run them before you finish.
