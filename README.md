@@ -150,7 +150,15 @@ acceptable, and check your company's policy before using a work account.
 
 ## Adding your own tasks
 
-Copy a folder in `tasks/` and edit it. Each task has:
+**See [docs/ADDING_TASKS.md](docs/ADDING_TASKS.md)** for a step-by-step guide to turning
+a real issue from your own codebase into a task. To start from a working template:
+
+```bash
+python tools/new_task.py my_issue_name                                   # Python
+python tools/new_task.py my_issue_name --lang csharp --tier hard --project MyApp
+```
+
+Each task has:
 
 - `prompt.md`: what Copilot is asked
 - `workspace/`: the starting code Copilot sees
@@ -161,5 +169,3 @@ Copy a folder in `tasks/` and edit it. Each task has:
 - `task.json`: title, category, difficulty, plus `tier`, `lang` (`python` or `csharp`)
   and optional `max_credits` / `timeout`
 
-Tasks from your real codebase will tell you more than these generic ones. A few of
-your own typical tickets make a good addition.
