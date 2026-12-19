@@ -1,0 +1,1 @@
+{"title": "Migrate a C# payments library to async and fix double-charging", "category": "migration + concurrency/idempotency", "difficulty": "hard", "tier": "hard", "lang": "csharp", "max_credits": 120, "timeout": 1800, "grader_project": "HiddenTests"}

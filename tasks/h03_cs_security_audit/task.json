@@ -1,0 +1,1 @@
+{"title": "Security audit of a small C# document service", "category": "security audit", "difficulty": "hard", "tier": "hard", "lang": "csharp", "max_credits": 100, "timeout": 1800, "grader_project": "HiddenTests"}

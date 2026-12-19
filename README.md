@@ -5,14 +5,43 @@ Gemini 4 Hydrogen) **inside GitHub Copilot**, the harness you use every day.
 Each task runs through Copilot CLI in agent mode with the model you choose. The
 result is graded with hidden tests, and the AI credits each run used are recorded.
 
-- 10 short Python coding tasks (bug fixes, implementing from a spec, a multi-file
-  bug, writing tests, refactoring, messy CSV data, CLI flags, performance)
+- **Core tier**: 10 short Python tasks for small, fast models (bug fixes,
+  implementing from a spec, a multi-file bug, writing tests, refactoring, messy CSV
+  data, CLI flags, performance)
+- **Hard tier**: 6 bigger C# and Python tasks for mid-level models (see below)
 - Each run starts in a fresh temporary folder with its own Copilot session
 - A per-run credit cap and an overall budget, so a test can't eat your month
 - Results go to `results.csv` and a readable `summary.md`
 
 Needs Python 3.8+ (standard library only), Copilot CLI (signed in) and, optionally,
-git for diff stats. Works on macOS, Linux and Windows.
+git for diff stats. The C# tasks also need the .NET SDK (8 or newer). They use a tiny
+built-in test runner, so no NuGet packages are downloaded. Works on macOS, Linux and
+Windows.
+
+All tasks were written for this bench, not copied from public benchmarks, so models
+can't have memorised the answers.
+
+## The two tiers
+
+| Tier | Tasks | For | Default cap per run | Default budget |
+|---|---|---|---|---|
+| `core` (default) | t01-t10, Python | Haiku / Hydrogen class models | 40 credits | 300 |
+| `hard` | h01-h06, C# + Python | Sonnet / Neon / Terra class models | 100-120 credits | 800 |
+
+Hard tasks:
+
+| Task | Lang | What makes it hard |
+|---|---|---|
+| h01_cs_report_timezones | C# | Vague finance complaint. The bugs are spread across time zones, DST, refunds, range ends and a CSV importer |
+| h02_cs_async_payments | C# | Sync-to-async migration across a library, plus fixing double-charging (idempotency keys) and cancellation |
+| h03_cs_security_audit | C# | Pentest reported 2 issues and there are 7: path traversal, SQL injection, unsalted hashes, secrets in logs, open redirect, guessable tokens, missing access check |
+| h04_py_stale_prices | Python | Stale prices only in non-USD currencies. The root cause spans cache keys, a buggy cache method that fails silently, and rate refreshes |
+| h05_py_job_worker | Python | At-least-once job queue: idempotent processing across crashes, exponential backoff, dead-lettering |
+| h06_py_soft_delete | Python | Feature across schema, repository, service and API layers, including a SQLite migration that must keep existing data |
+
+Run the core tier first. If a mid-level model scores close to 100% there, the
+hard tier is where the differences will show. It's also worth running Haiku on
+the hard tier to see where the cheaper model starts to fall off.
 
 ## 1. Find the model IDs
 
@@ -39,6 +68,7 @@ python bench.py --copilot-bin "python tools/fake_copilot.py" --models fake-good,
 ```bash
 python bench.py --models MODEL_A,MODEL_B --tasks t01,t04 --dry-run   # show the commands
 python bench.py --models MODEL_A,MODEL_B --tasks t01,t04
+python bench.py --models MODEL_A,MODEL_B --tasks h01,h04             # hard-tier smoke test
 ```
 
 Look at the console line for each run. It should show a credit number and where it came
@@ -47,7 +77,9 @@ from (`ledger`, `json` or `text`). If it says `not found`, see Troubleshooting.
 ## 5. Full run
 
 ```bash
-python bench.py --models MODEL_A,MODEL_B
+python bench.py --models MODEL_A,MODEL_B                 # core tier
+python bench.py --models MODEL_A,MODEL_B --tier hard     # hard tier
+python bench.py --models MODEL_A,MODEL_B --tier hard --lang csharp
 ```
 
 You'll see the plan, the worst-case credits and a confirmation prompt before anything
@@ -57,13 +89,15 @@ is spent.
 
 | Option | Default | What it does |
 |---|---|---|
-| `--max-credits N` | 40 | Per-run cap, passed to Copilot's `--max-ai-credits` (soft cap, minimum 30). |
-| `--budget N` | 300 | Stops starting new runs once this many credits are used in total. Tasks go in the same order for every model, so all models stay comparable if it stops early. |
-| `--tasks t01,t05` | all | Pick tasks. `--list-tasks` shows them. |
+| `--tier core/hard/all` | core | Which set of tasks to run. |
+| `--lang python/csharp` | all | Only tasks in one language. |
+| `--max-credits N` | per task | Per-run cap, passed to Copilot's `--max-ai-credits` (soft cap, minimum 30). Defaults to 40 for core tasks and 100-120 for hard ones. |
+| `--budget N` | 300 / 800 | Stops starting new runs once this many credits are used in total. Tasks go in the same order for every model, so all models stay comparable if it stops early. |
+| `--tasks t01,h05` | | Pick tasks (overrides `--tier`). `--list-tasks` shows them. |
 | `--repeats N` | 1 | Repeat each run. Results vary between runs, so use 2-3 repeats before trusting small differences. |
 | `--effort low/medium/high/...` | CLI default | Reasoning effort, if the model supports it. |
 | `--extra-args "..."` | | Extra Copilot flags, e.g. `"--no-custom-instructions"` so your personal instructions don't affect results. |
-| `--timeout N` | 900 | Seconds before a run is killed. |
+| `--timeout N` | per task | Seconds before a run is killed (900 core, 1800 hard). |
 
 ## What you get
 
@@ -103,6 +137,9 @@ breaks down credits by model and day.
   `copilot update`.
 - **Stops after 3 errors in a row**: this is on purpose, so a typo doesn't burn
   through every task.
+- **C# "build failed"**: the grade details show the first compiler errors. The
+  runner sets each C# workspace's target framework to your installed SDK (for example
+  `net9.0`). To force a version, set `BENCH_DOTNET_TFM=net8.0`.
 
 ## Safety note
 
@@ -117,10 +154,12 @@ Copy a folder in `tasks/` and edit it. Each task has:
 
 - `prompt.md`: what Copilot is asked
 - `workspace/`: the starting code Copilot sees
-- `grader/test_*.py`: hidden unittest tests, copied in only after Copilot finishes
-  (or a `grader/grade.py` that prints `{"passed": n, "total": m}`)
+- `grader/`: hidden tests, copied in only after Copilot finishes. For Python, these are
+  `test_*.py` unittest files (or a `grade.py` that prints `{"passed": n, "total": m}`).
+  For C#, a `HiddenTests/` console project using `csharp/MiniTest.cs` (`[Test]` methods).
 - `reference/`: a correct solution used by `--selfcheck`, never shown to Copilot
-- `task.json`: title, category, difficulty
+- `task.json`: title, category, difficulty, plus `tier`, `lang` (`python` or `csharp`)
+  and optional `max_credits` / `timeout`
 
 Tasks from your real codebase will tell you more than these generic ones. A few of
 your own typical tickets make a good addition.

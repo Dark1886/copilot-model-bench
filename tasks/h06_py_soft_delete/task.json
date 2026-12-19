@@ -1,0 +1,1 @@
+{"title": "Add soft delete / restore / purge across layers with a SQLite migration", "category": "feature across layers", "difficulty": "hard", "tier": "hard", "lang": "python", "max_credits": 100, "timeout": 1800}

@@ -5,6 +5,7 @@ finished workspace *after* the agent has stopped, then run in a subprocess.
 Every grader prints one JSON line: {"passed": int, "total": int, "details": str}
 """
 import ast
+import re
 import json
 import os
 import shutil
@@ -94,5 +95,83 @@ def emit(result):
 def temp_copy(src):
     dst = tempfile.mkdtemp(prefix="cmb-grade-")
     shutil.copytree(src, dst, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__"))
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", "bin", "obj"))
     return dst
+
+
+# --------------------------------------------------------------------------- C# (.NET)
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DOTNET_ENV = {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+              "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+              "MSBUILDDISABLENODEREUSE": "1"}
+
+
+def dotnet_tfm():
+    """Target framework for the installed SDK, e.g. net8.0. Override with BENCH_DOTNET_TFM."""
+    if os.environ.get("BENCH_DOTNET_TFM"):
+        return os.environ["BENCH_DOTNET_TFM"]
+    try:
+        out = subprocess.run(["dotnet", "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+        major = int(out.split(".")[0])
+        return "net%d.0" % major
+    except Exception:  # noqa: BLE001
+        return "net8.0"
+
+
+def write_dotnet_props(folder, tfm=None):
+    """Point every project in the workspace at the installed SDK's framework."""
+    with open(os.path.join(ROOT, "csharp", "Directory.Build.props"), encoding="utf-8") as f:
+        props = f.read()
+    props = props.replace("<TargetFramework>net8.0</TargetFramework>",
+                          "<TargetFramework>%s</TargetFramework>" % (tfm or dotnet_tfm()))
+    with open(os.path.join(folder, "Directory.Build.props"), "w", encoding="utf-8") as f:
+        f.write(props)
+
+
+def _count_csharp_tests(folder):
+    n = 0
+    for name in os.listdir(folder):
+        if name.endswith(".cs") and name != "MiniTest.cs":
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                n += len(re.findall(r"\[Test\]", f.read()))
+    return n
+
+
+def dotnet_grade(task_dir, run_dir, project="HiddenTests"):
+    src = os.path.join(task_dir, "grader", project)
+    dst = os.path.join(run_dir, "_hidden_grader")
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+    shutil.copy(os.path.join(ROOT, "csharp", "MiniTest.cs"), dst)
+    total = _count_csharp_tests(dst)
+    csproj = os.path.join(dst, project + ".csproj")
+    env = dict(os.environ, **DOTNET_ENV)
+    try:
+        b = subprocess.run(["dotnet", "build", csproj, "-nologo", "-v", "q"], cwd=run_dir,
+                           capture_output=True, text=True, timeout=600, env=env)
+        if b.returncode != 0:
+            errs = [l.strip() for l in (b.stdout + b.stderr).splitlines() if ": error " in l]
+            seen = []
+            for e in errs:
+                m = re.search(r"([^/\\]+\.cs)\((\d+)", e)
+                msg = e.split(": error ", 1)[1].rsplit(" [", 1)[0]
+                short = ("%s:%s %s" % (m.group(1), m.group(2), msg)) if m else msg
+                if short not in seen:
+                    seen.append(short)
+            return {"passed": 0, "total": total,
+                    "details": "build failed: " + " | ".join(seen[:4])[:600]}
+        r = subprocess.run(["dotnet", "run", "--project", csproj, "--no-build", "--", "--json"],
+                           cwd=run_dir, capture_output=True, text=True, timeout=600, env=env)
+    except subprocess.TimeoutExpired:
+        return {"passed": 0, "total": total, "details": "hidden tests timed out"}
+    res = None
+    for line in r.stdout.splitlines():
+        if line.startswith("@@RESULT@@"):
+            res = json.loads(line[len("@@RESULT@@"):])
+    shutil.rmtree(dst, ignore_errors=True)
+    if res is None:
+        return {"passed": 0, "total": total, "details": "test run crashed: " + (r.stderr or r.stdout)[-500:]}
+    passed = min(total, max(0, res["run"] - res["bad"]))
+    details = "all hidden tests passed" if passed == total else "failed: " + ", ".join(res["failed_names"][:12])
+    return {"passed": passed, "total": total, "details": details}

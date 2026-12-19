@@ -1,0 +1,1 @@
+{"title": "Make a Python job worker idempotent with retries and dead-lettering", "category": "reliability / idempotency", "difficulty": "hard", "tier": "hard", "lang": "python", "max_credits": 100, "timeout": 1800}

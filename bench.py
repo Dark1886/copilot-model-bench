@@ -39,15 +39,22 @@ MIN_CAP = 30  # Copilot CLI rejects --max-ai-credits below this
 
 # --------------------------------------------------------------------------- tasks
 
-def load_tasks(selected=None):
+def load_tasks(selected=None, tier="core", lang="all"):
     tasks = []
-    for d in sorted(glob.glob(os.path.join(TASKS_DIR, "t*"))):
+    for d in sorted(glob.glob(os.path.join(TASKS_DIR, "*", "task.json"))):
+        d = os.path.dirname(d)
         tid = os.path.basename(d)
         with open(os.path.join(d, "task.json"), encoding="utf-8") as f:
             meta = json.load(f)
+        meta.setdefault("tier", "core")
+        meta.setdefault("lang", "python")
         with open(os.path.join(d, "prompt.md"), encoding="utf-8") as f:
             prompt = f.read().strip()
         tasks.append(dict(meta, id=tid, dir=d, prompt=prompt))
+    if not selected:
+        tasks = [t for t in tasks if tier == "all" or t["tier"] == tier]
+    if lang != "all":
+        tasks = [t for t in tasks if t["lang"] == lang]
     if selected:
         wanted = [s.strip() for s in selected.split(",") if s.strip()]
         picked = [t for t in tasks if any(t["id"] == w or t["id"].startswith(w + "_") for w in wanted)]
@@ -58,12 +65,26 @@ def load_tasks(selected=None):
     return tasks
 
 
+IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "bin", "obj", ".git", ".vs")
+
+
 def copy_workspace(task, dst):
-    shutil.copytree(os.path.join(task["dir"], "workspace"), dst, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(os.path.join(task["dir"], "workspace"), dst, dirs_exist_ok=True, ignore=IGNORE)
+    if task["lang"] == "csharp":
+        gradelib.write_dotnet_props(dst)
+
+
+def task_cap(args, task):
+    return args.max_credits or task.get("max_credits", 40)
+
+
+def task_timeout(args, task):
+    return args.timeout or task.get("timeout", 900)
 
 
 def grade(task, run_dir):
+    if task["lang"] == "csharp":
+        return gradelib.dotnet_grade(task["dir"], run_dir, task.get("grader_project", "HiddenTests"))
     custom = os.path.join(task["dir"], "grader", "grade.py")
     if not os.path.exists(custom):
         return gradelib.default_grade(task["dir"], run_dir)
@@ -86,7 +107,7 @@ def git_baseline(run_dir):
         return False
     git(run_dir, "init", "-q")
     with open(os.path.join(run_dir, ".git", "info", "exclude"), "a") as f:
-        f.write("\n__pycache__/\n*.pyc\n")
+        f.write("\n__pycache__/\n*.pyc\nbin/\nobj/\n")
     git(run_dir, "add", "-A")
     r = git(run_dir, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
             "-c", "commit.gpgsign=false", "commit", "-qm", "baseline")
@@ -254,7 +275,7 @@ def text_usage(text):
 
 # --------------------------------------------------------------------------- running
 
-def build_command(args, model, prompt, session_id):
+def build_command(args, model, prompt, session_id, cap):
     base = shlex.split(args.copilot_bin, posix=(os.name != "nt"))
     # runs happen in a temp folder, so make relative file paths in --copilot-bin absolute
     base = [os.path.abspath(b) if not os.path.isabs(b) and os.path.isfile(b) else b for b in base]
@@ -262,7 +283,7 @@ def build_command(args, model, prompt, session_id):
     if os.name == "nt":
         prompt = " ".join(prompt.split())  # newlines in args are fragile on Windows .cmd shims
     cmd = [exe, *base[1:], "-p", prompt, "--model", model,
-           "--max-ai-credits", str(args.max_credits),
+           "--max-ai-credits", str(cap),
            "--allow-all-tools", "--no-ask-user"]
     if not args.no_json:
         cmd.append("--output-format=json")
@@ -315,11 +336,11 @@ def run_one(args, task, model, rep, out_dir, db_override):
         has_git = git_baseline(work)
         session_id = str(uuid.uuid4())
         before_ids = session_state_ids()
-        cmd = build_command(args, model, task["prompt"], session_id)
+        cmd = build_command(args, model, task["prompt"], session_id, task_cap(args, task))
         with open(os.path.join(rdir, "command.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(shlex.quote(c) for c in cmd) + "\n\ncwd: " + work + "\n")
 
-        code, out, err, secs, timed_out = run_process(cmd, work, args.timeout)
+        code, out, err, secs, timed_out = run_process(cmd, work, task_timeout(args, task))
         with open(os.path.join(rdir, "copilot_stdout.jsonl"), "w", encoding="utf-8") as f:
             f.write(out)
         with open(os.path.join(rdir, "copilot_stderr.txt"), "w", encoding="utf-8") as f:
@@ -349,8 +370,7 @@ def run_one(args, task, model, rep, out_dir, db_override):
             files, added, removed, patch = git_changes(work)
             with open(os.path.join(rdir, "changes.diff"), "w", encoding="utf-8") as f:
                 f.write(patch)
-        shutil.copytree(work, os.path.join(rdir, "workspace_after"), dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        shutil.copytree(work, os.path.join(rdir, "workspace_after"), dirs_exist_ok=True, ignore=IGNORE)
 
         g = grade(task, work)
         with open(os.path.join(rdir, "grade.json"), "w", encoding="utf-8") as f:
@@ -359,7 +379,7 @@ def run_one(args, task, model, rep, out_dir, db_override):
         status = "pass" if g["passed"] == g["total"] else ("partial" if g["passed"] > 0 else "fail")
         notes = []
         if timed_out:
-            notes.append("timed out after %ds" % args.timeout)
+            notes.append("timed out after %ds" % task_timeout(args, task))
         if code not in (0, None):
             notes.append("copilot exit %s" % code)
             if files == 0 and credits is None:   # nothing changed and nothing billed: it never really ran
@@ -401,8 +421,9 @@ def write_summary(rows, models, tasks, out_dir, args):
         return float(v) if v not in ("", None) else None
 
     lines = ["# Copilot model bench results", "",
-             "Run at %s with `--max-ai-credits %s`%s." % (
-                 dt.datetime.now().strftime("%Y-%m-%d %H:%M"), args.max_credits,
+             "Run at %s. Tier: %s. Per-run credit cap: %s%s." % (
+                 dt.datetime.now().strftime("%Y-%m-%d %H:%M"), args.tier,
+                 args.max_credits or "per task (task.json)",
                  (", effort `%s`" % args.effort) if args.effort else ""), "",
              "## By model", "",
              "| Model | Full passes | Avg score | Total credits | Credits per full pass | Avg credits / task | Median time (s) | Input tokens | Output tokens |",
@@ -465,7 +486,11 @@ def overlay(src, dst):
 def selfcheck(tasks):
     print("Checking graders: starting code must NOT fully pass; reference solution must fully pass.\n")
     ok = True
+    have_dotnet = bool(shutil.which("dotnet"))
     for t in tasks:
+        if t["lang"] == "csharp" and not have_dotnet:
+            print("%-28s SKIPPED (dotnet not found on PATH)" % t["id"])
+            continue
         work = tempfile.mkdtemp(prefix="cmb-check-")
         try:
             copy_workspace(t, work)
@@ -488,15 +513,21 @@ def selfcheck(tasks):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--models", help="comma-separated Copilot model IDs, e.g. claude-haiku-4.5,gemini-4-hydrogen")
-    ap.add_argument("--tasks", help="comma-separated task IDs or prefixes (t01,t04). Default: all")
-    ap.add_argument("--max-credits", type=int, default=40,
-                    help="per-run AI credit cap passed to --max-ai-credits (soft; min %d, default 40)" % MIN_CAP)
-    ap.add_argument("--budget", type=float, default=300,
-                    help="stop starting new runs once this many credits are used in total (default 300)")
+    ap.add_argument("--tier", choices=["core", "hard", "all"],
+                    help="core = 10 short tasks for small models, hard = 6 bigger C#/Python tasks "
+                         "(default core; --list-tasks and --selfcheck default to all)")
+    ap.add_argument("--lang", choices=["python", "csharp", "all"], default="all", help="only tasks in this language")
+    ap.add_argument("--tasks", help="comma-separated task IDs or prefixes (t01,h03). Overrides --tier")
+    ap.add_argument("--max-credits", type=int,
+                    help="per-run AI credit cap passed to --max-ai-credits (soft; min %d). "
+                         "Default: from each task (40 core, 100-120 hard)" % MIN_CAP)
+    ap.add_argument("--budget", type=float,
+                    help="stop starting new runs once this many credits are used in total "
+                         "(default 300 for core, 800 for hard/all)")
     ap.add_argument("--repeats", type=int, default=1, help="runs per task per model (default 1)")
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                     help="reasoning effort passed to Copilot CLI (default: CLI default)")
-    ap.add_argument("--timeout", type=int, default=900, help="seconds before a run is killed (default 900)")
+    ap.add_argument("--timeout", type=int, help="seconds before a run is killed (default: from task, 900 core / 1800 hard)")
     ap.add_argument("--copilot-bin", default="copilot", help="command used to start Copilot CLI")
     ap.add_argument("--extra-args", default="", help='extra flags for copilot, e.g. "--no-custom-instructions"')
     ap.add_argument("--session-db", help="path to Copilot's session-store.db if not in ~/.copilot")
@@ -511,31 +542,42 @@ def main():
     ap.add_argument("--selfcheck", action="store_true", help="verify graders with reference solutions (no credits)")
     args = ap.parse_args()
 
-    tasks = load_tasks(args.tasks)
+    if args.tier is None:
+        args.tier = "all" if (args.list_tasks or args.selfcheck) else "core"
+    tasks = load_tasks(args.tasks, args.tier, args.lang)
     if args.list_tasks:
         for t in tasks:
-            print("%-28s %-30s %-7s %s" % (t["id"], t["category"], t["difficulty"], t["title"]))
+            print("%-30s %-5s %-7s %-34s %s" % (t["id"], t["tier"], t["lang"], t["category"], t["title"]))
         return
+    if not tasks:
+        sys.exit("No tasks selected.")
     if args.selfcheck:
         sys.exit(0 if selfcheck(tasks) else 1)
     if not args.models:
         ap.error("--models is required (run `copilot` and type /model to see the IDs you can use)")
-    if args.max_credits < MIN_CAP:
+    if args.max_credits is not None and args.max_credits < MIN_CAP:
         ap.error("--max-credits must be at least %d (Copilot CLI minimum)" % MIN_CAP)
     models = [m.strip() for m in args.models.split(",") if m.strip()]
+    if args.budget is None:
+        args.budget = 300 if all(t["tier"] == "core" for t in tasks) else 800
+    if any(t["lang"] == "csharp" for t in tasks) and not shutil.which("dotnet") and not args.dry_run:
+        sys.exit("The selected tasks include C# but `dotnet` isn't on PATH. Install the .NET SDK (8 or newer) "
+                 "or add --lang python.")
 
     n_runs = len(tasks) * len(models) * args.repeats
     print("Plan: %d task(s) x %d model(s) x %d repeat(s) = %d runs" % (len(tasks), len(models), args.repeats, n_runs))
     print("      models: %s" % ", ".join(models))
-    print("      per-run cap: %d credits (soft) | worst case if every run hits the cap: ~%d credits"
-          % (args.max_credits, n_runs * args.max_credits))
+    worst = sum(task_cap(args, t) for t in tasks) * len(models) * args.repeats
+    caps = sorted({task_cap(args, t) for t in tasks})
+    print("      per-run cap: %s credits (soft) | worst case if every run hits the cap: ~%d credits"
+          % ("/".join(str(c) for c in caps), worst))
     print("      stop starting new runs after: %g credits in total" % args.budget)
 
     if args.dry_run:
         for t in tasks:
             for m in models:
-                print("\n[%s / %s]\n  %s" % (t["id"], m, " ".join(shlex.quote(c) for c in
-                                                                build_command(args, m, t["prompt"], "<uuid>"))))
+                print("\n[%s / %s]\n  %s" % (t["id"], m, " ".join(shlex.quote(c) for c in build_command(
+                    args, m, t["prompt"], "<uuid>", task_cap(args, t)))))
         return
     if not shutil.which(shlex.split(args.copilot_bin, posix=(os.name != "nt"))[0]):
         sys.exit("Can't find %r on PATH. Install Copilot CLI or pass --copilot-bin." % args.copilot_bin)
@@ -573,7 +615,7 @@ def main():
                     writer.writerow(row)
                     f.flush()
                     c = row["credits"]
-                    spent += float(c) if c != "" else args.max_credits  # unknown -> assume the cap
+                    spent += float(c) if c != "" else task_cap(args, t)  # unknown -> assume the cap
                     print("        %s  %s/%s tests  %s credits (%s)  %.0fs%s" % (
                         row["status"].upper(), row["tests_passed"], row["tests_total"],
                         c if c != "" else "?", row["credits_source"] or "not found",

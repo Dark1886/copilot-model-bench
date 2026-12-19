@@ -1,0 +1,1 @@
+{"title": "Fix timezone, refund and range bugs in a C# sales report", "category": "bug hunt from symptoms", "difficulty": "hard", "tier": "hard", "lang": "csharp", "max_credits": 100, "timeout": 1800, "grader_project": "HiddenTests"}
