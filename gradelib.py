@@ -5,6 +5,7 @@ finished workspace *after* the agent has stopped, then run in a subprocess.
 Every grader prints one JSON line: {"passed": int, "total": int, "details": str}
 """
 import ast
+import functools
 import re
 import json
 import os
@@ -107,6 +108,7 @@ DOTNET_ENV = {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
               "MSBUILDDISABLENODEREUSE": "1"}
 
 
+@functools.lru_cache(maxsize=None)
 def dotnet_tfm():
     """Target framework for the installed SDK, e.g. net8.0. Override with BENCH_DOTNET_TFM."""
     if os.environ.get("BENCH_DOTNET_TFM"):
