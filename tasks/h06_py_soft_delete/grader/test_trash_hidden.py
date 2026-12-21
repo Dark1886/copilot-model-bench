@@ -1,4 +1,6 @@
+import gc
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -139,8 +141,11 @@ class HiddenTrashTests(unittest.TestCase):
         self.assertEqual(self.svc.purge_deleted(), 0)
 
     def test_upgrade_existing_v2_database(self):
-        fd, path = tempfile.mkstemp(suffix=".db")
-        os.close(fd)
+        # A temp folder, not just a temp file: on Windows an open SQLite connection
+        # locks the file, so os.remove() fails with WinError 32 (file in use).
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "notes.db")
+        svc = check = None
         try:
             raw = sqlite3.connect(path)
             raw.executescript(V1_SQL)
@@ -165,9 +170,14 @@ class HiddenTrashTests(unittest.TestCase):
             check = sqlite3.connect(path)
             self.assertGreaterEqual(check.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(check.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 4)
-            check.close()
         finally:
-            os.remove(path)
+            if check is not None:
+                check.close()
+            # build() doesn't expose its connection, so drop the service and let
+            # garbage collection close it before deleting the file.
+            del svc
+            gc.collect()
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_shipped_migrations_unchanged(self):
         self.assertEqual(migrations.MIGRATIONS[0][0], 1)
