@@ -6,6 +6,9 @@
 Model names: anything containing "good" applies the reference solution, "bad" changes
 nothing, "half" solves only even-numbered tasks. It prints fake usage events in the
 same spirit as the real CLI; the numbers are made up.
+
+Set FAKE_COPILOT_SLEEP=SECONDS to make each fake run take that long (handy for
+checking --parallel).
 """
 import argparse
 import json
@@ -14,6 +17,8 @@ import random
 import shutil
 import sqlite3
 import sys
+import time
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -48,7 +53,11 @@ def main():
             for f in files:
                 shutil.copy(os.path.join(base, f), os.path.join(rel, f))
 
-    rng = random.Random(hash((args.model, tid)) & 0xFFFF)
+    if os.environ.get("FAKE_COPILOT_SLEEP"):
+        time.sleep(float(os.environ["FAKE_COPILOT_SLEEP"]))
+
+    # crc32, not hash(): hash() of a str changes every process, which made fake credits vary
+    rng = random.Random(zlib.crc32(("%s|%s" % (args.model, tid)).encode()))
     calls = [(rng.randint(8000, 30000), rng.randint(200, 2000)) for _ in range(rng.randint(2, 5))]
     rate = 300000 if "big" in args.model else 100000   # pretend nano-AIU per token
     nanos = [int((i + 5 * o) * rate) for i, o in calls]

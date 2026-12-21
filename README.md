@@ -98,6 +98,38 @@ is spent.
 | `--effort low/medium/high/...` | CLI default | Reasoning effort, if the model supports it. |
 | `--extra-args "..."` | | Extra Copilot flags, e.g. `"--no-custom-instructions"` so your personal instructions don't affect results. |
 | `--timeout N` | per task | Seconds before a run is killed (900 core, 1800 hard). |
+| `--parallel [N]` | off | Run up to N runs at the same time (bare `--parallel` = 4). See below. |
+
+## Running in parallel
+
+By default runs happen one after another. Add `--parallel` (4 at a time) or
+`--parallel N` to run several at once:
+
+```bash
+python bench.py --models MODEL_A,MODEL_B --parallel        # 4 at a time
+python bench.py --models MODEL_A,MODEL_B --tier hard --parallel 6
+```
+
+Each run already has its own temporary folder and Copilot session, so results and
+credits are the same as a serial run. What changes:
+
+- **Budget**: a run that is still going counts as its full credit cap until it finishes,
+  so the total can't overshoot `--budget` by more than a serial run could.
+- **Times**: `duration_s` is wall time while other runs share the machine, so it
+  will be higher than in a serial run. The summary notes when `--parallel` was used.
+- **Grading**: at most half your CPU cores' worth of graders run at once, and tasks
+  with timing tests (`"perf_sensitive": true` in `task.json`, currently t10) are
+  graded alone so a busy machine can't fail a correct solution.
+- **Ctrl-C** stops every running Copilot process and still writes the summary.
+- Needs session ids, so it can't be combined with `--no-session-id`.
+- Above 8 at a time GitHub may rate-limit Copilot sessions. Throttled runs show up as
+  errors or slow runs.
+
+Try it for free with the fake Copilot (each fake run takes 5 seconds):
+
+```bash
+FAKE_COPILOT_SLEEP=5 python bench.py --copilot-bin "python tools/fake_copilot.py" --models fake-good,fake-bad --parallel --yes
+```
 
 ## What you get
 

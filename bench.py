@@ -12,6 +12,7 @@ Quick start (see README.md for more):
 Only the Python standard library is needed (Python 3.8+).
 """
 import argparse
+import concurrent.futures as cf
 import csv
 import datetime as dt
 import glob
@@ -26,6 +27,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -35,6 +37,8 @@ sys.path.insert(0, ROOT)
 import gradelib  # noqa: E402
 
 MIN_CAP = 30  # Copilot CLI rejects --max-ai-credits below this
+DEFAULT_PARALLEL = 4  # runs at a time for a bare --parallel
+PARALLEL_WARN = 8     # above this, GitHub may start rate-limiting Copilot sessions
 
 
 # --------------------------------------------------------------------------- tasks
@@ -82,7 +86,42 @@ def task_timeout(args, task):
     return args.timeout or task.get("timeout", 900)
 
 
+class GradeGate:
+    """Limits how many graders run at once in --parallel mode.
+
+    Ordinary tasks take one slot. Tasks marked "perf_sensitive" in task.json (timing
+    tests) take every slot, so nothing else is being graded while they run.
+    """
+
+    def __init__(self, slots):
+        self.slots = max(1, slots)
+        self._sem = threading.Semaphore(self.slots)
+        self._exclusive = threading.Lock()   # stops two exclusive graders from deadlocking
+
+    def run(self, exclusive, fn, *a):
+        if exclusive:
+            with self._exclusive:
+                for _ in range(self.slots):
+                    self._sem.acquire()
+            try:
+                return fn(*a)
+            finally:
+                for _ in range(self.slots):
+                    self._sem.release()
+        with self._sem:
+            return fn(*a)
+
+
+GRADE_GATE = None  # set in --parallel mode
+
+
 def grade(task, run_dir):
+    if GRADE_GATE is not None:
+        return GRADE_GATE.run(bool(task.get("perf_sensitive")), _grade, task, run_dir)
+    return _grade(task, run_dir)
+
+
+def _grade(task, run_dir):
     if task["lang"] == "csharp":
         return gradelib.dotnet_grade(task["dir"], run_dir, task.get("grader_project", "HiddenTests"))
     custom = os.path.join(task["dir"], "grader", "grade.py")
@@ -296,6 +335,33 @@ def build_command(args, model, prompt, session_id, cap):
     return cmd
 
 
+# Live Copilot processes, so Ctrl-C in --parallel mode can stop them all. Runs start in
+# their own session/process group, so Ctrl-C in the terminal does not reach them.
+LIVE_PROCS = set()
+LIVE_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
+def kill_tree(proc):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def kill_live_processes():
+    with LIVE_LOCK:
+        procs = list(LIVE_PROCS)
+    for p in procs:
+        kill_tree(p)
+
+
 def run_process(cmd, cwd, timeout):
     kwargs = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -308,23 +374,24 @@ def run_process(cmd, cwd, timeout):
         proc = subprocess.Popen(cmd, **kwargs)
     except FileNotFoundError:
         return 127, "", "could not start %r - is Copilot CLI installed and on PATH?" % cmd[0], 0.0, False
+    with LIVE_LOCK:
+        LIVE_PROCS.add(proc)
+    if STOPPING.is_set():   # Ctrl-C arrived while this one was starting
+        kill_tree(proc)
     try:
         out, err = proc.communicate(timeout=timeout)
         timed_out = False
     except subprocess.TimeoutExpired:
         timed_out = True
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
+        kill_tree(proc)
         out, err = proc.communicate()
+    finally:
+        with LIVE_LOCK:
+            LIVE_PROCS.discard(proc)
     return proc.returncode, out or "", err or "", time.time() - t0, timed_out
 
 
-def run_one(args, task, model, rep, out_dir, db_override):
+def run_one(args, task, model, rep, out_dir, db_override, parallel=False):
     run_id = "%s__%s__r%d" % (task["id"], re.sub(r"[^A-Za-z0-9._-]", "_", model), rep)
     rdir = os.path.join(out_dir, "runs", run_id)
     os.makedirs(rdir, exist_ok=True)
@@ -335,12 +402,17 @@ def run_one(args, task, model, rep, out_dir, db_override):
         copy_workspace(task, work)
         has_git = git_baseline(work)
         session_id = str(uuid.uuid4())
-        before_ids = session_state_ids()
+        # Diffing ~/.copilot/session-state only works when one run is alive at a time
+        before_ids = session_state_ids() if not parallel else set()
         cmd = build_command(args, model, task["prompt"], session_id, task_cap(args, task))
         with open(os.path.join(rdir, "command.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(shlex.quote(c) for c in cmd) + "\n\ncwd: " + work + "\n")
 
         code, out, err, secs, timed_out = run_process(cmd, work, task_timeout(args, task))
+        if parallel and STOPPING.is_set():
+            row.update(status="skipped", duration_s=round(secs, 1), session_id=session_id,
+                       notes="interrupted (Ctrl-C) - credits may still have been used")
+            return row
         with open(os.path.join(rdir, "copilot_stdout.jsonl"), "w", encoding="utf-8") as f:
             f.write(out)
         with open(os.path.join(rdir, "copilot_stderr.txt"), "w", encoding="utf-8") as f:
@@ -348,7 +420,7 @@ def run_one(args, task, model, rep, out_dir, db_override):
 
         # ---- usage: ledger first, then JSON events, then printed summary
         ju, tu = jsonl_usage(out), text_usage(out + "\n" + err)
-        new_ids = sorted(session_state_ids() - before_ids)
+        new_ids = sorted(session_state_ids() - before_ids) if not parallel else []
         sid = session_id if args.no_session_id is False else None
         sid = sid or ju.get("session_id") or tu.get("session_id") or (new_ids[0] if len(new_ids) == 1 else None)
         lu = ledger_usage(find_session_db(db_override), sid)
@@ -408,6 +480,120 @@ def run_one(args, task, model, rep, out_dir, db_override):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------- parallel
+
+def run_parallel(args, tasks, models, out_dir, csv_path):
+    """Run up to args.parallel runs at once. Only used with --parallel.
+
+    The main thread owns all shared state (spend, CSV, console); workers only call
+    run_one. Runs are started in the same task-major order as the serial loop.
+    Budget: a run in flight counts as its full cap until it finishes, so the total
+    can't overshoot the budget by more than a serial run could.
+    """
+    global GRADE_GATE
+    n = args.parallel
+    GRADE_GATE = GradeGate(min(n, max(1, (os.cpu_count() or 2) // 2)))
+    if any(t["lang"] == "csharp" for t in tasks):
+        gradelib.dotnet_tfm()   # ask dotnet once, before builds run side by side
+
+    jobs = [(rep, t, m) for rep in range(1, args.repeats + 1) for t in tasks for m in models]
+    n_runs = len(jobs)
+    results = {}          # job index -> row
+    pending = {}          # future -> (index, task)
+    spent = reserved = 0.0
+    next_i = 0
+    errors_in_a_row = 0
+    stop_reason = None
+
+    def skipped_row(rep, t, m, why):
+        return {"run_id": "%s__%s__r%d" % (t["id"], m, rep), "task": t["id"],
+                "category": t["category"], "model": m, "repeat": rep,
+                "status": "skipped", "notes": why}
+
+    f = open(csv_path, "w", newline="", encoding="utf-8")
+    writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+    writer.writeheader()
+    pool = cf.ThreadPoolExecutor(max_workers=n)
+    try:
+        while next_i < n_runs or pending:
+            # start runs while there's a free slot and the budget allows it
+            while stop_reason is None and next_i < n_runs and len(pending) < n:
+                rep, t, m = jobs[next_i]
+                if spent + reserved >= args.budget:
+                    if pending:
+                        break         # wait: finished runs may free up reserved credits
+                    stop_reason = "budget reached"
+                    break
+                print("[%d/%d] start  %s  ->  %s" % (next_i + 1, n_runs, t["id"], m), flush=True)
+                fut = pool.submit(run_one, args, t, m, rep, out_dir, args.session_db, True)
+                pending[fut] = (next_i, t)
+                reserved += task_cap(args, t)
+                next_i += 1
+            if stop_reason is not None and not pending:
+                break
+            if not pending:
+                continue
+            # short timeout so Ctrl-C is noticed promptly (Windows can't interrupt a bare wait)
+            done, _ = cf.wait(list(pending), timeout=1.0, return_when=cf.FIRST_COMPLETED)
+            for fut in done:
+                i, t = pending.pop(fut)
+                reserved -= task_cap(args, t)
+                rep, _, m = jobs[i]
+                try:
+                    row = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    row = skipped_row(rep, t, m, "bench error: %s" % e)
+                    row["status"] = "error"
+                results[i] = row
+                writer.writerow(row)
+                f.flush()
+                c = row.get("credits", "")
+                spent += float(c) if c != "" else task_cap(args, t)  # unknown -> assume the cap
+                print("[%d/%d] done   %s  ->  %s  %s  %s/%s tests  %s credits (%s)  %.0fs%s" % (
+                    i + 1, n_runs, t["id"], m, row["status"].upper(),
+                    row.get("tests_passed", "?"), row.get("tests_total", "?"),
+                    c if c != "" else "?", row.get("credits_source") or "not found",
+                    float(row.get("duration_s") or 0),
+                    ("  [" + row["notes"][:160] + "]") if row.get("notes") else ""))
+                print("        total so far: %.1f credits, %d running" % (spent, len(pending)), flush=True)
+                errors_in_a_row = errors_in_a_row + 1 if row["status"] == "error" else 0
+                if errors_in_a_row >= 3 and stop_reason is None:
+                    stop_reason = "stopped after 3 errors in a row"
+                    print("\nStopping: 3 runs in a row failed to start properly. Check %s"
+                          "\n(wrong model ID? not signed in? old CLI version?)"
+                          "\nWaiting for %d run(s) already going." % (
+                              os.path.join(out_dir, "runs", row["run_id"], "copilot_stderr.txt"),
+                              len(pending)), flush=True)
+    except KeyboardInterrupt:
+        STOPPING.set()
+        stop_reason = "interrupted (Ctrl-C)"
+        print("\nCtrl-C: stopping %d running Copilot process(es)..." % len(pending), flush=True)
+        kill_live_processes()
+        for fut, (i, t) in pending.items():
+            rep, _, m = jobs[i]
+            try:
+                results[i] = fut.result()
+            except Exception:  # noqa: BLE001
+                results[i] = skipped_row(rep, t, m, "interrupted (Ctrl-C)")
+        pending.clear()
+    finally:
+        pool.shutdown(wait=True)
+        f.close()
+
+    for i in range(n_runs):
+        if i not in results:
+            rep, t, m = jobs[i]
+            results[i] = skipped_row(rep, t, m, stop_reason or "not started")
+    rows = [results[i] for i in range(n_runs)]
+    # rows finished in any order; rewrite the CSV in plan order, like a serial run
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    print("\nTotal: %.1f credits" % spent)
+    return rows
+
+
 # --------------------------------------------------------------------------- reporting
 
 FIELDS = ["run_id", "task", "category", "model", "repeat", "status", "score", "tests_passed",
@@ -424,7 +610,9 @@ def write_summary(rows, models, tasks, out_dir, args):
              "Run at %s. Tier: %s. Per-run credit cap: %s%s." % (
                  dt.datetime.now().strftime("%Y-%m-%d %H:%M"), args.tier,
                  args.max_credits or "per task (task.json)",
-                 (", effort `%s`" % args.effort) if args.effort else ""), "",
+                 (", effort `%s`" % args.effort) if args.effort else "") +
+             ((" Ran up to %d at a time (--parallel), so times include contention." % args.parallel)
+              if getattr(args, "parallel", None) and args.parallel > 1 else ""), "",
              "## By model", "",
              "| Model | Full passes | Avg score | Total credits | Credits per full pass | Avg credits / task | Median time (s) | Input tokens | Output tokens |",
              "|---|---|---|---|---|---|---|---|---|"]
@@ -528,6 +716,9 @@ def main():
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                     help="reasoning effort passed to Copilot CLI (default: CLI default)")
     ap.add_argument("--timeout", type=int, help="seconds before a run is killed (default: from task, 900 core / 1800 hard)")
+    ap.add_argument("--parallel", type=int, nargs="?", const=DEFAULT_PARALLEL, metavar="N",
+                    help="run up to N runs at the same time (bare --parallel = %d). Off by default"
+                         % DEFAULT_PARALLEL)
     ap.add_argument("--copilot-bin", default="copilot", help="command used to start Copilot CLI")
     ap.add_argument("--extra-args", default="", help='extra flags for copilot, e.g. "--no-custom-instructions"')
     ap.add_argument("--session-db", help="path to Copilot's session-store.db if not in ~/.copilot")
@@ -557,6 +748,12 @@ def main():
         ap.error("--models is required (run `copilot` and type /model to see the IDs you can use)")
     if args.max_credits is not None and args.max_credits < MIN_CAP:
         ap.error("--max-credits must be at least %d (Copilot CLI minimum)" % MIN_CAP)
+    if args.parallel is not None:
+        if args.parallel < 1:
+            ap.error("--parallel must be at least 1")
+        if args.parallel > 1 and args.no_session_id:
+            ap.error("--parallel needs session ids to tell runs' credits apart; "
+                     "drop --no-session-id or run without --parallel")
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     if args.budget is None:
         args.budget = 300 if all(t["tier"] == "core" for t in tasks) else 800
@@ -572,6 +769,11 @@ def main():
     print("      per-run cap: %s credits (soft) | worst case if every run hits the cap: ~%d credits"
           % ("/".join(str(c) for c in caps), worst))
     print("      stop starting new runs after: %g credits in total" % args.budget)
+    if args.parallel and args.parallel > 1:
+        print("      running up to %d at a time (--parallel)" % args.parallel)
+        if args.parallel > PARALLEL_WARN:
+            print("      warning: more than %d at once may get rate-limited by GitHub; "
+                  "throttled runs show up as errors or slow runs" % PARALLEL_WARN)
 
     if args.dry_run:
         for t in tasks:
@@ -590,6 +792,11 @@ def main():
     out_dir = os.path.join(args.out, stamp)
     os.makedirs(os.path.join(out_dir, "runs"), exist_ok=True)
     csv_path = os.path.join(out_dir, "results.csv")
+    if args.parallel and args.parallel > 1:
+        rows = run_parallel(args, tasks, models, out_dir, csv_path)
+        print("\n" + write_summary(rows, models, tasks, out_dir, args))
+        print("\nResults saved in %s" % out_dir)
+        return
     rows, spent = [], 0.0
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
